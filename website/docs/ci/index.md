@@ -70,20 +70,19 @@ does not hold this information. It still works as before, and DockSec asks you t
 save it again. Review the findings first, because saving accepts everything the
 scan finds.
 
-Existing `"version": 3` baselines that recorded `image-unsigned` findings with a
-tag or digest (for example `ghcr.io/org/api:42`) are normalized in memory on
-load to match `"version": 4`, without rewriting the file on disk. A higher
-severity is still reported, and entries for several tags of one unsigned
-repository accept that many findings for any tag or digest of it;
-`image-unexpected-signer` entries keep their tag or digest intact. When loading
-normalizes tagged unsigned entries, DockSec prints a warning asking you to
-review the findings and save the file again with `--update-baseline`. Older
-baselines (versions 1 through 3) that recorded an unprefixed relative Dockerfile
-path on an image signature entry (such as `Dockerfile` or `docker/Dockerfile`
-rather than `./Dockerfile`) are also normalized in memory against the baseline
-file's directory (with an info notice on version 3); if the baseline file lives
-in a different directory than the one DockSec was previously run from, review
-the findings and save it again with `--update-baseline`.
+Existing `"version": 3` (and older) baselines that recorded `image-unsigned`
+findings with a tag or digest (for example `ghcr.io/org/api:42`) keep those
+exact tags on load so existing CI gates are never widened silently: `:42` still
+matches, while an unreviewed tag such as `:43` counts as new until you review
+the findings and save a `"version": 4` baseline with `--update-baseline`.
+`image-unexpected-signer` entries always keep their tag or digest intact. Older
+baselines (versions 1 through 3) that recorded an unprefixed relative
+Dockerfile-named path on an image signature entry (such as `Dockerfile`,
+`Dockerfile.prod`, or `docker/Dockerfile` rather than `./Dockerfile`) are
+normalized in memory against the baseline file's directory (with an info notice
+on version 3); if the baseline file lives in a different directory than the one
+DockSec was previously run from, or uses a custom filename, review the findings
+and save it again with `--update-baseline`.
 
 Dockerfile paths are stored relative to the baseline file, so a committed
 baseline works on every machine and in CI. If you move the baseline file or the

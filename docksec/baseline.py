@@ -104,6 +104,16 @@ def fingerprint(vuln: Dict) -> str:
     return f"{place}:{subject}|{pkg}"
 
 
+def _looks_like_dockerfile_path(target: str) -> bool:
+    """Return True when ``target`` has a Dockerfile-style filename."""
+    basename = os.path.basename(target.replace("\\", "/")).lower()
+    return (
+        basename == "dockerfile"
+        or basename.startswith("dockerfile.")
+        or basename.endswith(".dockerfile")
+    )
+
+
 def _normalize_unprefixed_provenance_path(
     vuln_id: str, target: str, pkg: str, folder: str
 ) -> str:
@@ -112,10 +122,8 @@ def _normalize_unprefixed_provenance_path(
 
     Older DockSec versions passed raw ``args.dockerfile`` (such as
     ``Dockerfile`` or ``docker/Dockerfile``) to ``provenance.to_findings``, so
-    ``_to_relative`` left it without a ``./`` prefix. Image targets (``-i``)
-    always satisfy ``split_reference(target)[0] == pkg`` or start with
-    ``sha256:``; any other non-blank relative target on a provenance entry is
-    an unprefixed Dockerfile path.
+    ``_to_relative`` left it without a ``./`` prefix. Restricting this to
+    Dockerfile-named paths avoids rewriting unusual image references.
     """
     if (
         vuln_id not in _PROVENANCE_RULES
@@ -124,39 +132,49 @@ def _normalize_unprefixed_provenance_path(
         or target.startswith("sha256:")
         or target == pkg
         or split_reference(target)[0] == pkg
+        or not _looks_like_dockerfile_path(target)
     ):
         return target
     return os.path.normpath(os.path.join(folder, target))
 
 
+def _upgrade_v1(vuln_id: str, target: str, pkg: str) -> str:
+    """Upgrade a version 1 target (Trivy image tags and compose line numbers)
+    without stripping bare provenance tags so older baselines are never
+    silently widened on load."""
+    if match := _IMAGE_TARGET.fullmatch(target):
+        target = match[1] + match[2]
+    elif pkg == "docker-compose" and (match := _COMPOSE_RULE_TARGET.fullmatch(target)):
+        target = match[1]
+    return f"{vuln_id}|{target}|{pkg}"
+
+
 def _normalize_legacy_entry(
     saved: str, folder: str, *, upgrade_v1: bool
-) -> tuple[str, bool, bool]:
+) -> tuple[str, bool]:
     """Normalize an older (v1-v3) baseline fingerprint in memory.
 
-    Returns ``(normalized_entry, stripped_unsigned_tag, normalized_path)``.
-    All legacy versions (v1-v3) share provenance path and bare unsigned-image
-    normalization. Only version 1 runs ``_fingerprint`` (Trivy and compose
-    line-number stripping), because version 2 and version 3 files already ran
-    ``_fingerprint`` when saved and running ``_COMPOSE_RULE_TARGET`` a second
-    time would strip numeric compose service names or subjects (such as
-    ``a:b.yml:8080`` or ``compose.yml:db:5432``).
+    Returns ``(normalized_entry, normalized_path)``. Bare ``image-unsigned``
+    tags and digests on older baselines are preserved verbatim so loading an
+    older file never silently widens what tags it accepts; ``new_findings``
+    still matches those exact tags until the user saves a version 4 baseline
+    with ``--update-baseline``. Only version 1 runs Trivy/compose target
+    upgrading, because version 2 and version 3 files already ran
+    ``_fingerprint`` when saved.
     """
     entry = _to_absolute(saved, folder)
     parts = re.fullmatch(r"([^|]*)\|(.*)\|([^|]*)", entry)
     if not parts:
-        return entry, False, False
+        return entry, False
 
     vuln_id, target, pkg = parts.groups()
     resolved = _normalize_unprefixed_provenance_path(vuln_id, target, pkg, folder)
     normalized_path = resolved != target
     target = resolved
 
-    stripped = _strip_bare_image_suffix(vuln_id, target, pkg)
-    stripped_tag = stripped != target
     if upgrade_v1:
-        return _fingerprint(vuln_id, target, pkg), stripped_tag, normalized_path
-    return f"{vuln_id}|{stripped}|{pkg}", stripped_tag, normalized_path
+        return _upgrade_v1(vuln_id, target, pkg), normalized_path
+    return f"{vuln_id}|{target}|{pkg}", normalized_path
 
 
 def _folder(path: str) -> str:
@@ -217,7 +235,6 @@ def load_baseline(path: str) -> List[str]:
     folder = _folder(path)
     if version in (3, _FORMAT_VERSION):
         entries = []
-        stripped_tags = False
         normalized_paths = False
         for entry in saved:
             known, _, severity = entry.rpartition("|")
@@ -229,25 +246,14 @@ def load_baseline(path: str) -> List[str]:
                     f"{entry!r}. Save it again with --update-baseline."
                 )
             if version == 3:
-                known, stripped, norm_path = _normalize_legacy_entry(
+                known, norm_path = _normalize_legacy_entry(
                     known, folder, upgrade_v1=False
                 )
-                stripped_tags = stripped_tags or stripped
                 normalized_paths = normalized_paths or norm_path
             else:
                 known = _to_absolute(known, folder)
             entries.append(f"{known}|{severity}")
-        # Only notify when loading actually rewrote an entry, so a version 3 file
-        # without affected provenance entries stays quiet on every run.
-        if stripped_tags:
-            ui.warn(
-                f"{path} was saved by an older DockSec version. Unsigned image "
-                f"entries are normalized in memory without tags or digests, so "
-                f"entries for different tags of one repository accept that many "
-                f"findings for any tag or digest of it. The file on disk is "
-                f"unchanged; review the findings and save it again with --update-baseline."
-            )
-        elif normalized_paths:
+        if normalized_paths:
             ui.info(
                 f"{path} was saved by an older DockSec version. Relative Dockerfile "
                 f"paths on provenance entries are normalized in memory against the "
@@ -256,25 +262,15 @@ def load_baseline(path: str) -> List[str]:
             )
         return entries
 
-    upgraded = []
-    stripped_tags = False
-    for entry in saved:
-        normalized, stripped, _ = _normalize_legacy_entry(
-            entry, folder, upgrade_v1=(version == 1)
-        )
-        upgraded.append(normalized)
-        stripped_tags = stripped_tags or stripped
+    upgraded = [
+        _normalize_legacy_entry(entry, folder, upgrade_v1=(version == 1))[0]
+        for entry in saved
+    ]
     if saved:
-        note = (
-            " Unsigned image entries are normalized in memory without tags or digests."
-            if stripped_tags
-            else ""
-        )
-        notify = ui.warn if stripped_tags else ui.info
-        notify(
+        ui.info(
             f"{path} was saved by an older DockSec version. With that file, a finding "
             f"whose severity rises and a second match of the same rule in the same place do "
-            f"not count as new.{note} The file on disk is unchanged; review the findings "
+            f"not count as new. The file on disk is unchanged; review the findings "
             f"and save it again with --update-baseline."
         )
     return upgraded
@@ -303,6 +299,24 @@ def save_baseline(path: str, results: Dict) -> None:
         json.dump({"version": _FORMAT_VERSION, "fingerprints": fingerprints}, f, indent=2)
 
 
+def _candidate_identities(vuln: Dict) -> List[str]:
+    """Identities a baseline entry may match for ``vuln``.
+
+    Version 4 baselines store tag-agnostic ``image-unsigned`` entries; older
+    v1-v3 baselines kept the exact tag or digest on disk. Checking the exact
+    tagged form first and then the tag-agnostic form lets older baselines keep
+    matching only the exact tag they recorded without silently widening them to
+    other tags until re-saved as version 4.
+    """
+    identity = fingerprint(vuln)
+    vuln_id = str(vuln.get("VulnerabilityID") or "UNKNOWN")
+    if vuln_id in _TAG_AGNOSTIC_PROVENANCE_RULES:
+        raw = f"{vuln_id}|{vuln.get('Target') or ''}|{vuln.get('PkgName') or ''}"
+        if raw != identity:
+            return [raw, identity]
+    return [identity]
+
+
 def new_findings(results: Dict, baseline_entries: List[str]) -> List[Dict]:
     """Return the findings in results that the baseline does not accept.
 
@@ -319,15 +333,24 @@ def new_findings(results: Dict, baseline_entries: List[str]) -> List[Dict]:
     # accepts it, so that a finding never uses up an entry a more severe one needs.
     for index in sorted(range(len(vulnerabilities)), key=lambda i: -ranks[i]):
         vuln = vulnerabilities[index]
-        if _version_2_fingerprint(vuln) in accepted:
+        candidates = _candidate_identities(vuln)
+        v2_identity = _version_2_fingerprint(vuln)
+        unscored = [v2_identity, *(c for c in candidates if c != v2_identity)]
+        if any(cand in accepted for cand in unscored):
             known.add(index)
             continue
-        identity = fingerprint(vuln)
+        matched = False
         for severity in reversed(Severity.values()):
-            entry = f"{identity}|{severity}"
-            if Severity.rank(severity) >= ranks[index] and accepted[entry] > 0:
-                known.add(index)
-                if not is_package_finding(vuln):
-                    accepted[entry] -= 1
+            if Severity.rank(severity) < ranks[index]:
+                continue
+            for identity in candidates:
+                entry = f"{identity}|{severity}"
+                if accepted[entry] > 0:
+                    known.add(index)
+                    if not is_package_finding(vuln):
+                        accepted[entry] -= 1
+                    matched = True
+                    break
+            if matched:
                 break
     return [vuln for index, vuln in enumerate(vulnerabilities) if index not in known]
