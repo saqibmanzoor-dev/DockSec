@@ -469,13 +469,16 @@ class TestProvenanceBaseline(unittest.TestCase):
 
     @staticmethod
     def _finding(target, pkg, rule="image-unsigned", severity="MEDIUM", **extra):
-        return {
+        finding = {
             "VulnerabilityID": rule,
             "Target": target,
             "PkgName": pkg,
             "Severity": severity,
             **extra,
         }
+        if rule in ("image-unsigned", "image-unexpected-signer") and "Source" not in finding:
+            finding["Source"] = "cosign"
+        return finding
 
     @staticmethod
     def _write_json(path, payload):
@@ -582,6 +585,13 @@ class TestProvenanceBaseline(unittest.TestCase):
             self.assertEqual(baseline.new_findings({"json_data": [new_unsigned_tag]}, loaded), [new_unsigned_tag])
             self.assertEqual(baseline.new_findings({"json_data": [new_signer_tag]}, loaded), [new_signer_tag])
             self.assertEqual(baseline.new_findings({"json_data": [findings[2], other_port]}, loaded), [other_port])
+            # Severity rise and duplicate copy on a v3 image-unsigned entry both count as new.
+            raised_unsigned = {**findings[0], "Severity": "HIGH"}
+            self.assertEqual(baseline.new_findings({"json_data": [raised_unsigned]}, loaded), [raised_unsigned])
+            self.assertEqual(
+                len(baseline.new_findings({"json_data": [findings[0], dict(findings[0])]}, loaded)),
+                1,
+            )
 
     def test_v3_untagged_entry_cannot_accept_tagged_finding_or_bypass_higher_severity(self):
         with tempfile.TemporaryDirectory() as d:
@@ -616,6 +626,11 @@ class TestProvenanceBaseline(unittest.TestCase):
             self.assertNotEqual(lv3, lv4)
             self.assertEqual(baseline.new_findings({"json_data": [tagged_new]}, lv3), [tagged_new])
             self.assertEqual(baseline.new_findings({"json_data": [tagged_new]}, lv4), [])
+            # Copying/slicing to a plain list fails closed (strict exact-tag matching)
+            # unless version=4 is passed explicitly.
+            self.assertEqual(baseline.new_findings({"json_data": [tagged_new]}, list(lv3)), [tagged_new])
+            self.assertEqual(baseline.new_findings({"json_data": [tagged_new]}, list(lv4)), [tagged_new])
+            self.assertEqual(baseline.new_findings({"json_data": [tagged_new]}, list(lv4), version=4), [])
 
     def test_prefixed_absolute_and_non_dockerfile_provenance_entries_stay_untouched_on_load(self):
         for vuln_id, target, pkg in (
@@ -714,51 +729,63 @@ class TestProvenanceBaseline(unittest.TestCase):
         import sys
         from docksec import cli, docker_scanner, findings as findings_mod, output, provenance
 
-        with tempfile.TemporaryDirectory() as d:
-            root = os.path.realpath(d)
-            os.makedirs(os.path.join(root, ".git"))
-            with open(os.path.join(root, "Dockerfile"), "w", encoding="utf-8") as f:
-                f.write("FROM python:3.12\n")
-            baseline_path = os.path.join(root, ".docksec-baseline.json")
-            reports_dir = os.path.join(root, "reports")
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink), tempfile.TemporaryDirectory() as d:
+                root = os.path.realpath(d)
+                os.makedirs(os.path.join(root, ".git"))
+                if symlink:
+                    os.makedirs(os.path.join(root, "real"))
+                    real_df = os.path.join(root, "real", "Dockerfile")
+                    with open(real_df, "w", encoding="utf-8") as f:
+                        f.write("FROM python:3.12\n")
+                    os.symlink(real_df, os.path.join(root, "link.Dockerfile"))
+                    cli_target = "./link.Dockerfile"
+                    expected_rel = "./real/Dockerfile"
+                else:
+                    with open(os.path.join(root, "Dockerfile"), "w", encoding="utf-8") as f:
+                        f.write("FROM python:3.12\n")
+                    cli_target = "./Dockerfile"
+                    expected_rel = "./Dockerfile"
+                baseline_path = os.path.join(root, ".docksec-baseline.json")
+                reports_dir = os.path.join(root, "reports")
 
-            class _FakeScanner(docker_scanner.DockerSecurityScanner):
-                def _check_tools(self):
-                    return []
+                class _FakeScanner(docker_scanner.DockerSecurityScanner):
+                    def _check_tools(self):
+                        return []
 
-            def _fake_df(path, **_kwargs):
-                return ([{
-                    "VulnerabilityID": "DL3006", "Target": path, "PkgName": "dockerfile",
-                    "InstalledVersion": "N/A", "FixedVersion": None, "Severity": "MEDIUM",
-                    "Title": "Unpinned image", "Description": "Unpinned image",
-                    "Status": "affected", "CVSS": None, "PrimaryURL": "https://example.invalid/DL3006",
-                    "Line": 1, "Source": "hadolint",
-                }], [])
+                def _fake_df(path, **_kwargs):
+                    return ([{
+                        "VulnerabilityID": "DL3006", "Target": path, "PkgName": "dockerfile",
+                        "InstalledVersion": "N/A", "FixedVersion": None, "Severity": "MEDIUM",
+                        "Title": "Unpinned image", "Description": "Unpinned image",
+                        "Status": "affected", "CVSS": None, "PrimaryURL": "https://example.invalid/DL3006",
+                        "Line": 1, "Source": "hadolint",
+                    }], [])
 
-            check = provenance.ImageCheck(image="python:3.12", status=provenance.UNSIGNED, line=1)
-            common = [
-                "docksec", "./Dockerfile", "--scan-only", "--no-eol", "--verify-images",
-                "--no-config", "--output-dir", reports_dir, "--format", "json",
-                "--baseline", baseline_path,
-            ]
-            prev_cwd = os.getcwd()
-            try:
-                os.chdir(root)
-                with patch.object(docker_scanner, "DockerSecurityScanner", _FakeScanner), \
-                        patch.object(findings_mod, "scan_dockerfile_findings", side_effect=_fake_df), \
-                        patch.object(provenance, "check_images", return_value=[check]), \
-                        patch.object(output, "_console", None):
-                    with patch.object(sys, "argv", [*common, "--update-baseline"]):
-                        cli.main()
-                    with open(baseline_path, encoding="utf-8") as f:
-                        saved = json.load(f)
-                    self.assertEqual(saved["version"], 4)
-                    self.assertIn("DL3006|./Dockerfile|dockerfile|MEDIUM", saved["fingerprints"])
-                    self.assertIn("image-unsigned|./Dockerfile|python|MEDIUM", saved["fingerprints"])
-                    with patch.object(sys, "argv", [*common, "--fail-on", "medium"]):
-                        cli.main()
-            finally:
-                os.chdir(prev_cwd)
+                check = provenance.ImageCheck(image="python:3.12", status=provenance.UNSIGNED, line=1)
+                common = [
+                    "docksec", cli_target, "--scan-only", "--no-eol", "--verify-images",
+                    "--no-config", "--output-dir", reports_dir, "--format", "json",
+                    "--baseline", baseline_path,
+                ]
+                prev_cwd = os.getcwd()
+                try:
+                    os.chdir(root)
+                    with patch.object(docker_scanner, "DockerSecurityScanner", _FakeScanner), \
+                            patch.object(findings_mod, "scan_dockerfile_findings", side_effect=_fake_df), \
+                            patch.object(provenance, "check_images", return_value=[check]), \
+                            patch.object(output, "_console", None):
+                        with patch.object(sys, "argv", [*common, "--update-baseline"]):
+                            cli.main()
+                        with open(baseline_path, encoding="utf-8") as f:
+                            saved = json.load(f)
+                        self.assertEqual(saved["version"], 4)
+                        self.assertIn(f"DL3006|{expected_rel}|dockerfile|MEDIUM", saved["fingerprints"])
+                        self.assertIn(f"image-unsigned|{expected_rel}|python|MEDIUM", saved["fingerprints"])
+                        with patch.object(sys, "argv", [*common, "--fail-on", "medium"]):
+                            cli.main()
+                finally:
+                    os.chdir(prev_cwd)
 
     def test_v1_and_v2_tagged_provenance_entries_keep_exact_tag_match(self):
         cases = (

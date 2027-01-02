@@ -14,7 +14,7 @@ import json
 import os
 import re
 from collections import Counter
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from docksec import output as ui
 from docksec.enums import Severity
@@ -202,6 +202,8 @@ class _BaselineEntries(list):
     def __ne__(self, other: object) -> bool:
         return not self.__eq__(other)
 
+    __hash__ = None  # mutable list subclass, intentionally unhashable
+
 
 def _to_relative(saved: str, folder: str) -> str:
     """Write an absolute path in a fingerprint as "./..." or "../..." from folder."""
@@ -329,16 +331,32 @@ def _legacy_unsigned_identity(vuln: Dict) -> str:
     return fingerprint(vuln)
 
 
-def new_findings(results: Dict, baseline_entries: List[str]) -> List[Dict]:
+def new_findings(
+    results: Dict,
+    baseline_entries: List[str],
+    *,
+    version: Optional[int] = None,
+) -> List[Dict]:
     """Return the findings in results that the baseline does not accept.
 
     An entry accepts a finding of the same or a lower severity. For a Dockerfile or
     compose rule it accepts one finding, so a second match is new. For a package it
-    accepts every copy. An entry without a severity, from an older file, accepts
+    accepts every copy. An entry without a severity, from a v1 or v2 file, accepts
     every finding with its fingerprint.
+
+    When ``version`` is omitted, it is read from ``load_baseline()``'s return
+    value; plain ``list[str]`` inputs without version metadata default to strict
+    exact-tag matching for ``image-unsigned`` so slicing or copying an older
+    baseline never widens what it accepts.
     """
     accepted = Counter(baseline_entries)
-    tag_agnostic_unsigned = getattr(baseline_entries, "version", _FORMAT_VERSION) >= _FORMAT_VERSION
+    resolved_version = (
+        version if version is not None else getattr(baseline_entries, "version", None)
+    )
+    tag_agnostic_unsigned = (
+        resolved_version is not None and resolved_version >= _FORMAT_VERSION
+    )
+    allow_unscored = resolved_version is None or resolved_version < 3
     vulnerabilities = results.get("json_data", [])
     ranks = [Severity.rank(vuln.get("Severity")) for vuln in vulnerabilities]
     known = set()
@@ -356,7 +374,7 @@ def new_findings(results: Dict, baseline_entries: List[str]) -> List[Dict]:
                 if str(vuln.get("VulnerabilityID") or "UNKNOWN") in _TAG_AGNOSTIC_PROVENANCE_RULES
                 else _version_2_fingerprint(vuln)
             )
-        if v2_identity in accepted:
+        if allow_unscored and v2_identity in accepted:
             known.add(index)
             continue
         for severity in reversed(Severity.values()):
