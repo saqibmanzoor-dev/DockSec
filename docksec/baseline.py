@@ -194,6 +194,14 @@ class _BaselineEntries(list):
         super().__init__(entries)
         self.version = version
 
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _BaselineEntries):
+            return self.version == other.version and super().__eq__(other)
+        return super().__eq__(other)
+
+    def __ne__(self, other: object) -> bool:
+        return not self.__eq__(other)
+
 
 def _to_relative(saved: str, folder: str) -> str:
     """Write an absolute path in a fingerprint as "./..." or "../..." from folder."""
