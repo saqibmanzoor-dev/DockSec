@@ -667,6 +667,72 @@ class TestProvenanceBaseline(unittest.TestCase):
                 [other_port],
             )
 
+    def test_v3_untagged_entry_cannot_accept_tagged_finding_or_bypass_higher_severity(self):
+        """A v3 entry recorded without a tag must only match an untagged finding
+        and never act as a v4 wildcard across tags or bypass a higher-severity
+        tagged v3 entry."""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "baseline.json")
+            with open(path, "w") as f:
+                json.dump(
+                    {
+                        "version": 3,
+                        "fingerprints": [
+                            "image-unsigned|ghcr.io/acme/api|ghcr.io/acme/api|MEDIUM",
+                            "image-unsigned|ghcr.io/acme/api:42|ghcr.io/acme/api|HIGH",
+                        ],
+                    },
+                    f,
+                )
+            loaded = baseline.load_baseline(path)
+            self.assertEqual(loaded.version, 3)
+
+            tagged_critical = {
+                "VulnerabilityID": "image-unsigned",
+                "Target": "ghcr.io/acme/api:42",
+                "PkgName": "ghcr.io/acme/api",
+                "Severity": "CRITICAL",
+            }
+            tagged_new = {
+                "VulnerabilityID": "image-unsigned",
+                "Target": "ghcr.io/acme/api:99",
+                "PkgName": "ghcr.io/acme/api",
+                "Severity": "MEDIUM",
+            }
+            untagged_exact = {
+                "VulnerabilityID": "image-unsigned",
+                "Target": "ghcr.io/acme/api",
+                "PkgName": "ghcr.io/acme/api",
+                "Severity": "MEDIUM",
+            }
+            # Untagged v3 entry matches only untagged; :99 and raised :42 are new.
+            self.assertEqual(
+                baseline.new_findings(
+                    {"json_data": [untagged_exact, tagged_new, tagged_critical]},
+                    loaded,
+                ),
+                [tagged_new, tagged_critical],
+            )
+
+            # In v4, the untagged entry explicitly matches across tags up to its severity.
+            v4_path = os.path.join(d, "v4.json")
+            with open(v4_path, "w") as f:
+                json.dump(
+                    {
+                        "version": 4,
+                        "fingerprints": [
+                            "image-unsigned|ghcr.io/acme/api|ghcr.io/acme/api|MEDIUM",
+                        ],
+                    },
+                    f,
+                )
+            loaded_v4 = baseline.load_baseline(v4_path)
+            self.assertEqual(loaded_v4.version, 4)
+            self.assertEqual(
+                baseline.new_findings({"json_data": [tagged_new]}, loaded_v4),
+                [],
+            )
+
     def test_prefixed_absolute_and_non_dockerfile_provenance_entries_stay_untouched_on_load(self):
         """Loading an older v1-v3 file must never probe the filesystem, treat a
         colon in a Dockerfile path as a tag, or rewrite image references (even
@@ -772,6 +838,150 @@ class TestProvenanceBaseline(unittest.TestCase):
                         "Line": 1,
                     }
                     self.assertEqual(baseline.new_findings({"json_data": [finding]}, loaded), [])
+
+    def test_unprefixed_relative_dockerfile_in_different_directory_does_not_match(self):
+        """When an older baseline lives in a subdirectory (e.g. ci/baseline.json)
+        different from the repo root where DockSec previously ran, resolving the
+        bare Dockerfile entry against the baseline directory does not falsely
+        match the repo-root Dockerfile; it reports as new until re-saved."""
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.realpath(d)
+            ci_dir = os.path.join(root, "ci")
+            os.makedirs(ci_dir)
+            path = os.path.join(ci_dir, "baseline.json")
+            with open(path, "w") as f:
+                json.dump(
+                    {
+                        "version": 3,
+                        "fingerprints": ["image-unsigned|Dockerfile|python|MEDIUM"],
+                    },
+                    f,
+                )
+            loaded = baseline.load_baseline(path)
+            repo_root_finding = {
+                "VulnerabilityID": "image-unsigned",
+                "Target": os.path.join(root, "Dockerfile"),
+                "PkgName": "python",
+                "Severity": "MEDIUM",
+                "Line": 1,
+            }
+            self.assertEqual(
+                baseline.new_findings({"json_data": [repo_root_finding]}, loaded),
+                [repo_root_finding],
+            )
+
+    def test_cli_main_round_trips_relative_dockerfile_provenance_and_linter_targets(self):
+        """End-to-end cli.main() test: provenance and Dockerfile scanner findings
+        share the same resolved Target, round-trip to ./Dockerfile in the v4
+        baseline file, and exit 0 on a back-to-back --fail-on scan."""
+        import sys
+        from docksec import cli, docker_scanner, findings as findings_mod, output, provenance
+
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.realpath(d)
+            os.makedirs(os.path.join(root, ".git"))
+            dockerfile = os.path.join(root, "Dockerfile")
+            with open(dockerfile, "w", encoding="utf-8") as f:
+                f.write("FROM python:3.12\n")
+            baseline_path = os.path.join(root, ".docksec-baseline.json")
+            reports_dir = os.path.join(root, "reports")
+
+            class _FakeScanner(docker_scanner.DockerSecurityScanner):
+                def _check_tools(self):
+                    return []
+
+            def _fake_dockerfile_findings(path, **_kwargs):
+                return (
+                    [
+                        {
+                            "VulnerabilityID": "DL3006",
+                            "Target": path,
+                            "PkgName": "dockerfile",
+                            "InstalledVersion": "N/A",
+                            "FixedVersion": None,
+                            "Severity": "MEDIUM",
+                            "Title": "Always tag the version of an image",
+                            "Description": "Unpinned image",
+                            "Status": "affected",
+                            "CVSS": None,
+                            "PrimaryURL": "https://example.invalid/DL3006",
+                            "Line": 1,
+                            "Source": "hadolint",
+                        }
+                    ],
+                    [],
+                )
+
+            unsigned_check = provenance.ImageCheck(
+                image="python:3.12",
+                status=provenance.UNSIGNED,
+                line=1,
+            )
+
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                with patch.object(docker_scanner, "DockerSecurityScanner", _FakeScanner), \
+                        patch.object(findings_mod, "scan_dockerfile_findings", side_effect=_fake_dockerfile_findings), \
+                        patch.object(provenance, "check_images", return_value=[unsigned_check]), \
+                        patch.object(output, "_console", None):
+                    # First run: save v4 baseline from ./Dockerfile.
+                    with patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "docksec",
+                            "./Dockerfile",
+                            "--scan-only",
+                            "--no-eol",
+                            "--verify-images",
+                            "--no-config",
+                            "--output-dir",
+                            reports_dir,
+                            "--format",
+                            "json",
+                            "--baseline",
+                            baseline_path,
+                            "--update-baseline",
+                        ],
+                    ):
+                        cli.main()
+
+                    with open(baseline_path, encoding="utf-8") as f:
+                        saved = json.load(f)
+                    self.assertEqual(saved["version"], 4)
+                    # Both Hadolint and provenance findings round-trip to ./Dockerfile.
+                    self.assertIn("DL3006|./Dockerfile|dockerfile|MEDIUM", saved["fingerprints"])
+                    self.assertIn(
+                        "image-unsigned|./Dockerfile|python|MEDIUM",
+                        saved["fingerprints"],
+                    )
+
+                    # Second identical run with --fail-on medium must exit 0.
+                    with patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "docksec",
+                            "./Dockerfile",
+                            "--scan-only",
+                            "--no-eol",
+                            "--verify-images",
+                            "--no-config",
+                            "--output-dir",
+                            reports_dir,
+                            "--format",
+                            "json",
+                            "--fail-on",
+                            "medium",
+                            "--baseline",
+                            baseline_path,
+                        ],
+                    ):
+                        # Second identical run with --fail-on medium must succeed (exit 0).
+                        cli.main()
+            finally:
+                os.chdir(prev_cwd)
 
     def test_v1_and_v2_tagged_provenance_entries_keep_exact_tag_match(self):
         cases = (

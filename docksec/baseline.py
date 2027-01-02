@@ -182,6 +182,19 @@ def _folder(path: str) -> str:
     return os.path.realpath(os.path.dirname(path))
 
 
+class _BaselineEntries(list):
+    """List of loaded baseline entries that remembers its format version.
+
+    Behaves as a regular ``list[str]`` for all callers while allowing
+    ``new_findings`` to enforce exact-tag matching for older v1-v3 baselines
+    and tag-agnostic ``image-unsigned`` matching only for version 4 baselines.
+    """
+
+    def __init__(self, entries: List[str], version: int):
+        super().__init__(entries)
+        self.version = version
+
+
 def _to_relative(saved: str, folder: str) -> str:
     """Write an absolute path in a fingerprint as "./..." or "../..." from folder."""
     parts = _PATH.fullmatch(saved)
@@ -260,7 +273,7 @@ def load_baseline(path: str) -> List[str]:
                 f"baseline directory. The file on disk is unchanged; review the "
                 f"findings and save it again with --update-baseline."
             )
-        return entries
+        return _BaselineEntries(entries, version)
 
     upgraded = [
         _normalize_legacy_entry(entry, folder, upgrade_v1=(version == 1))[0]
@@ -273,7 +286,7 @@ def load_baseline(path: str) -> List[str]:
             f"not count as new. The file on disk is unchanged; review the findings "
             f"and save it again with --update-baseline."
         )
-    return upgraded
+    return _BaselineEntries(upgraded, version)
 
 
 def save_baseline(path: str, results: Dict) -> None:
@@ -299,22 +312,13 @@ def save_baseline(path: str, results: Dict) -> None:
         json.dump({"version": _FORMAT_VERSION, "fingerprints": fingerprints}, f, indent=2)
 
 
-def _candidate_identities(vuln: Dict) -> List[str]:
-    """Identities a baseline entry may match for ``vuln``.
-
-    Version 4 baselines store tag-agnostic ``image-unsigned`` entries; older
-    v1-v3 baselines kept the exact tag or digest on disk. Checking the exact
-    tagged form first and then the tag-agnostic form lets older baselines keep
-    matching only the exact tag they recorded without silently widening them to
-    other tags until re-saved as version 4.
-    """
-    identity = fingerprint(vuln)
+def _legacy_unsigned_identity(vuln: Dict) -> str:
+    """Exact (tag-preserving) identity for ``image-unsigned`` findings when
+    matching against older v1-v3 baselines."""
     vuln_id = str(vuln.get("VulnerabilityID") or "UNKNOWN")
     if vuln_id in _TAG_AGNOSTIC_PROVENANCE_RULES:
-        raw = f"{vuln_id}|{vuln.get('Target') or ''}|{vuln.get('PkgName') or ''}"
-        if raw != identity:
-            return [raw, identity]
-    return [identity]
+        return f"{vuln_id}|{vuln.get('Target') or ''}|{vuln.get('PkgName') or ''}"
+    return fingerprint(vuln)
 
 
 def new_findings(results: Dict, baseline_entries: List[str]) -> List[Dict]:
@@ -326,6 +330,7 @@ def new_findings(results: Dict, baseline_entries: List[str]) -> List[Dict]:
     every finding with its fingerprint.
     """
     accepted = Counter(baseline_entries)
+    tag_agnostic_unsigned = getattr(baseline_entries, "version", _FORMAT_VERSION) >= _FORMAT_VERSION
     vulnerabilities = results.get("json_data", [])
     ranks = [Severity.rank(vuln.get("Severity")) for vuln in vulnerabilities]
     known = set()
@@ -333,24 +338,24 @@ def new_findings(results: Dict, baseline_entries: List[str]) -> List[Dict]:
     # accepts it, so that a finding never uses up an entry a more severe one needs.
     for index in sorted(range(len(vulnerabilities)), key=lambda i: -ranks[i]):
         vuln = vulnerabilities[index]
-        candidates = _candidate_identities(vuln)
-        v2_identity = _version_2_fingerprint(vuln)
-        unscored = [v2_identity, *(c for c in candidates if c != v2_identity)]
-        if any(cand in accepted for cand in unscored):
+        if tag_agnostic_unsigned:
+            v2_identity = _version_2_fingerprint(vuln)
+            identity = fingerprint(vuln)
+        else:
+            identity = _legacy_unsigned_identity(vuln)
+            v2_identity = (
+                identity
+                if str(vuln.get("VulnerabilityID") or "UNKNOWN") in _TAG_AGNOSTIC_PROVENANCE_RULES
+                else _version_2_fingerprint(vuln)
+            )
+        if v2_identity in accepted:
             known.add(index)
             continue
-        matched = False
         for severity in reversed(Severity.values()):
-            if Severity.rank(severity) < ranks[index]:
-                continue
-            for identity in candidates:
-                entry = f"{identity}|{severity}"
-                if accepted[entry] > 0:
-                    known.add(index)
-                    if not is_package_finding(vuln):
-                        accepted[entry] -= 1
-                    matched = True
-                    break
-            if matched:
+            entry = f"{identity}|{severity}"
+            if Severity.rank(severity) >= ranks[index] and accepted[entry] > 0:
+                known.add(index)
+                if not is_package_finding(vuln):
+                    accepted[entry] -= 1
                 break
     return [vuln for index, vuln in enumerate(vulnerabilities) if index not in known]
