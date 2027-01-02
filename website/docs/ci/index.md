@@ -37,11 +37,11 @@ docksec Dockerfile --scan-only --baseline .docksec-baseline.json --update-baseli
 docksec Dockerfile --scan-only --fail-on high --baseline .docksec-baseline.json
 ```
 
-Image tags (except for `-i` `image-unexpected-signer` findings) and compose line
-numbers are not part of the comparison, so tagging every build differently does
-not make old findings count as new. The image name and the OS version are. Use
-one baseline file per image, and after a base image update (Debian 12.8 to 12.9,
-or 11 to 12) review the findings and save the baseline again.
+Image tags and compose line numbers are not part of the comparison, so tagging
+every build differently does not make old findings count as new. The image name
+and the OS version are. Use one baseline file per image, and after a base image
+update (Debian 12.8 to 12.9, or 11 to 12) review the findings and save the
+baseline again.
 
 The baseline accepts the findings that were there when you saved it. These still
 count as new:
@@ -51,38 +51,15 @@ count as new:
   secret in `ENV`
 - in a compose file, another capability, host mount, published port, secret
   variable or disabled security option in the same service
-- for `-i` image verification, an `image-unexpected-signer` finding on a
-  different tag or digest (its tag or digest stays in the fingerprint so a newly
-  introduced tag signed by an unexpected identity still fails the gate)
 
-Not counted as new: another copy of an accepted package with the same CVE, a
-match that replaces an accepted one of the same rule in a Dockerfile (such as
-one secret in `ENV` instead of another), and a different tag or digest of a
-repository already baselined for `image-unsigned` (up to the accepted count).
-This avoids breaking the ratchet on per-build CI tags such as
-`ghcr.io/org/api:42` to `ghcr.io/org/api:43`, matching how DockSec already
-ignores image tags on Dockerfile `FROM` checks and Trivy image findings, with
-the trade-off that swapping to a different, unreviewed unsigned tag or digest
-of a baselined repository is also accepted up to that count.
+Two things are not new: another copy of an accepted package with the same CVE,
+and a match that replaces an accepted one of the same rule in a Dockerfile, such
+as one secret in `ENV` instead of another.
 
 A baseline file from an older DockSec version (`"version": 2`, or no version)
 does not hold this information. It still works as before, and DockSec asks you to
 save it again. Review the findings first, because saving accepts everything the
 scan finds.
-
-Existing `"version": 3` (and older) baselines that recorded `image-unsigned`
-findings with a tag or digest (for example `ghcr.io/org/api:42`) keep those
-exact tags on load so existing CI gates are never widened silently: `:42` still
-matches, while an unreviewed tag such as `:43` counts as new until you review
-the findings and save a `"version": 4` baseline with `--update-baseline`.
-`image-unexpected-signer` entries always keep their tag or digest intact. Older
-baselines (versions 1 through 3) that recorded an unprefixed relative
-Dockerfile-named path on an image signature entry (such as `Dockerfile`,
-`Dockerfile.prod`, or `docker/Dockerfile` rather than `./Dockerfile`) are
-normalized in memory against the baseline file's directory (with an info notice
-on version 3); if the baseline file lives in a different directory than the one
-DockSec was previously run from, or uses a custom filename, review the findings
-and save it again with `--update-baseline`.
 
 Dockerfile paths are stored relative to the baseline file, so a committed
 baseline works on every machine and in CI. If you move the baseline file or the
