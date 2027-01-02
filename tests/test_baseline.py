@@ -517,6 +517,7 @@ class TestProvenanceBaseline(unittest.TestCase):
         # Prefix mismatches must not be stripped.
         for target, pkg in (
             ("localhost:5000/api", "localhost"),
+            ("ghcr.io/acme/api:42", "ghcr.io/acme/other"),
             ("api:1", "a"),
         ):
             with self.subTest(target=target, pkg=pkg):
@@ -669,28 +670,26 @@ class TestProvenanceBaseline(unittest.TestCase):
                 [other_port],
             )
 
-    def test_dockerfile_and_mismatched_provenance_entries_are_left_untouched_on_load(self):
-        """Loading an older v2/v3 file must never probe the filesystem, treat a
-        colon in a Dockerfile path as a tag, or rewrite an image target whose
-        repository does not match PkgName."""
-        for target, pkg in (
-            ("./Dockerfile", "python"),
-            ("./ci/Dockerfile", "ghcr.io/acme/api"),
-            ("app/Dockerfile", "app"),
-            ("app:1/Dockerfile", "app"),
-            ("./app:1/Dockerfile", "app"),
-            ("/repo/app:1/Dockerfile", "app"),
-            ("/repo/dir:1/Dockerfile", "ghcr.io/acme/api"),
-            # Image references whose repository does not match pkg must stay intact.
-            ("localhost:5000/api", "localhost"),
-            ("ghcr.io/acme/api:42", "ghcr.io/acme/other"),
+    def test_prefixed_and_absolute_provenance_entries_are_left_untouched_on_load(self):
+        """Loading an older v1-v3 file must never probe the filesystem, treat a
+        colon in a Dockerfile path as a tag, or rewrite image targets whose
+        repository matches PkgName (or sha256 IDs)."""
+        for vuln_id, target, pkg in (
+            ("image-unsigned", "./Dockerfile", "python"),
+            ("image-unsigned", "./ci/Dockerfile", "ghcr.io/acme/api"),
+            ("image-unsigned", "./app:1/Dockerfile", "app"),
+            ("image-unsigned", "/repo/app:1/Dockerfile", "app"),
+            ("image-unsigned", "/repo/dir:1/Dockerfile", "ghcr.io/acme/api"),
+            ("image-unsigned", "localhost:5000/api", "localhost:5000/api"),
+            ("image-unsigned", "sha256:ab12", "sha256:ab12"),
+            ("image-unexpected-signer", "ghcr.io/acme/api:42", "ghcr.io/acme/api"),
         ):
             for version in (1, 2, 3):
-                with self.subTest(target=target, pkg=pkg, version=version), \
+                with self.subTest(vuln_id=vuln_id, target=target, pkg=pkg, version=version), \
                         tempfile.TemporaryDirectory() as d:
                     root = os.path.realpath(d)
                     path = os.path.join(root, "baseline.json")
-                    known = f"image-unsigned|{target}|{pkg}"
+                    known = f"{vuln_id}|{target}|{pkg}"
                     saved = known if version in (1, 2) else f"{known}|MEDIUM"
                     payload = {"fingerprints": [saved]} if version == 1 else {"version": version, "fingerprints": [saved]}
                     with open(path, "w") as f:
@@ -706,11 +705,11 @@ class TestProvenanceBaseline(unittest.TestCase):
                     if version == 3:
                         info.assert_not_called()
                     finding = {
-                        "VulnerabilityID": "image-unsigned",
+                        "VulnerabilityID": vuln_id,
                         "Target": absolute.split("|")[1],
                         "PkgName": pkg,
                         "Severity": "MEDIUM",
-                        "Line": 1,
+                        "Line": 1 if "Dockerfile" in target else None,
                     }
                     self.assertEqual(baseline.new_findings({"json_data": [finding]}, loaded), [])
 
@@ -727,81 +726,126 @@ class TestProvenanceBaseline(unittest.TestCase):
         warn.assert_not_called()
         self.assertEqual(loaded, [entry])
 
-    def test_unprefixed_relative_dockerfile_entry_is_not_normalized_on_load(self):
-        """An older v3 entry storing a bare relative Dockerfile path (without ./)
-        is left as-is with no load warning and reports the resolved-path finding
-        as new until saved again."""
-        with tempfile.TemporaryDirectory() as d:
-            root = os.path.realpath(d)
-            path = os.path.join(root, "baseline.json")
-            dockerfile = os.path.join(root, "Dockerfile")
-            saved = "image-unsigned|Dockerfile|python|MEDIUM"
-            with open(path, "w") as f:
-                json.dump({"version": 3, "fingerprints": [saved]}, f)
-            with patch("docksec.baseline.ui.info") as info, \
-                    patch("docksec.baseline.ui.warn") as warn:
-                loaded = baseline.load_baseline(path)
-        info.assert_not_called()
-        warn.assert_not_called()
-        self.assertEqual(loaded, [saved])
-        finding = {
-            "VulnerabilityID": "image-unsigned",
-            "Target": dockerfile,
-            "PkgName": "python",
-            "Severity": "MEDIUM",
-            "Line": 1,
-        }
-        self.assertEqual(baseline.new_findings({"json_data": [finding]}, loaded), [finding])
+    def test_unprefixed_relative_dockerfile_entries_are_normalized_on_load(self):
+        """Older v1-v3 entries storing an unprefixed relative Dockerfile path
+        (such as Dockerfile or docker/Dockerfile) are resolved against the
+        baseline folder purely via path strings with no filesystem probing."""
+        for vuln_id, target, pkg in (
+            ("image-unsigned", "Dockerfile", "python"),
+            ("image-unsigned", "docker/Dockerfile", "python"),
+            ("image-unsigned", "app/Dockerfile", "app"),
+            ("image-unsigned", "app:1/Dockerfile", "app"),
+            ("image-unexpected-signer", "Dockerfile", "ghcr.io/acme/api"),
+        ):
+            for version in (1, 2, 3):
+                with self.subTest(vuln_id=vuln_id, target=target, pkg=pkg, version=version), \
+                        tempfile.TemporaryDirectory() as d:
+                    root = os.path.realpath(d)
+                    path = os.path.join(root, "baseline.json")
+                    expected_target = os.path.normpath(os.path.join(root, target))
+                    known = f"{vuln_id}|{target}|{pkg}"
+                    saved = known if version in (1, 2) else f"{known}|MEDIUM"
+                    payload = (
+                        {"fingerprints": [saved]}
+                        if version == 1
+                        else {"version": version, "fingerprints": [saved]}
+                    )
+                    with open(path, "w") as f:
+                        json.dump(payload, f)
+                    with patch("docksec.baseline.ui.info") as info, \
+                            patch("docksec.baseline.ui.warn") as warn:
+                        loaded = baseline.load_baseline(path)
+                    warn.assert_not_called()
+                    info.assert_called_once()
+                    expected_entry = f"{vuln_id}|{expected_target}|{pkg}"
+                    self.assertEqual(
+                        loaded,
+                        [expected_entry if version in (1, 2) else f"{expected_entry}|MEDIUM"],
+                    )
+                    finding = {
+                        "VulnerabilityID": vuln_id,
+                        "Target": expected_target,
+                        "PkgName": pkg,
+                        "Severity": "MEDIUM",
+                        "Line": 1,
+                    }
+                    self.assertEqual(baseline.new_findings({"json_data": [finding]}, loaded), [])
 
-    def test_v2_tagged_provenance_entry_normalizes_and_reports_migration(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "baseline.json")
-            with open(path, "w") as f:
-                json.dump(
-                    {
-                        "version": 2,
-                        "fingerprints": [
-                            "image-unsigned|ghcr.io/acme/api:42|ghcr.io/acme/api",
-                        ],
-                    },
-                    f,
-                )
-            with patch("docksec.baseline.ui.info") as info, \
-                    patch("docksec.baseline.ui.warn") as warn:
-                loaded = baseline.load_baseline(path)
-        info.assert_not_called()
-        warn.assert_called_once()
-        message = warn.call_args[0][0]
-        self.assertIn("--update-baseline", message)
-        self.assertIn("normalized in memory without tags or digests", message)
-        self.assertNotIn("accept that many findings", message)
-        self.assertEqual(loaded, ["image-unsigned|ghcr.io/acme/api|ghcr.io/acme/api"])
-
-        # Same repository with a new build tag passes the ratchet (parity with _IMAGE_TARGET).
-        same_repo_new_tag = {
-            "VulnerabilityID": "image-unsigned",
-            "Target": "ghcr.io/acme/api:99",
-            "PkgName": "ghcr.io/acme/api",
-            "Severity": "MEDIUM",
-            "Source": "cosign",
-        }
-        other_repo = {
-            **same_repo_new_tag,
-            "Target": "ghcr.io/acme/other:99",
-            "PkgName": "ghcr.io/acme/other",
-        }
-        other_rule = {
-            **same_repo_new_tag,
-            "VulnerabilityID": "image-unexpected-signer",
-            "Severity": "HIGH",
-        }
-        self.assertEqual(
-            baseline.new_findings(
-                {"json_data": [same_repo_new_tag, other_repo, other_rule]},
-                loaded,
+    def test_v1_and_v2_tagged_provenance_entries_normalize_consistently(self):
+        cases = (
+            (
+                1,
+                [
+                    "image-unsigned|ghcr.io/acme/api:42|ghcr.io/acme/api",
+                    "CVE-2026-0001|myapp:42 (alpine 3.22.8)|openssl",
+                    "plain-non-fingerprint-entry",
+                ],
+                [
+                    "image-unsigned|ghcr.io/acme/api|ghcr.io/acme/api",
+                    "CVE-2026-0001|myapp (alpine 3.22.8)|openssl",
+                    "plain-non-fingerprint-entry",
+                ],
             ),
-            [other_repo, other_rule],
+            (
+                2,
+                [
+                    "image-unsigned|ghcr.io/acme/api:42|ghcr.io/acme/api",
+                    "CVE-1|a:b.yml:8080|docker-compose",
+                    "plain-non-fingerprint-entry",
+                ],
+                [
+                    "image-unsigned|ghcr.io/acme/api|ghcr.io/acme/api",
+                    "CVE-1|a:b.yml:8080|docker-compose",
+                    "plain-non-fingerprint-entry",
+                ],
+            ),
         )
+        for version, entries, expected in cases:
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "baseline.json")
+                payload = (
+                    {"fingerprints": entries}
+                    if version == 1
+                    else {"version": version, "fingerprints": entries}
+                )
+                with open(path, "w") as f:
+                    json.dump(payload, f)
+                with patch("docksec.baseline.ui.info") as info, \
+                        patch("docksec.baseline.ui.warn") as warn:
+                    loaded = baseline.load_baseline(path)
+                info.assert_not_called()
+                warn.assert_called_once()
+                message = warn.call_args[0][0]
+                self.assertIn("--update-baseline", message)
+                self.assertIn("normalized in memory without tags or digests", message)
+                self.assertNotIn("accept that many findings", message)
+                self.assertEqual(loaded, expected)
+
+                # Same repository with a new build tag passes the ratchet.
+                same_repo_new_tag = {
+                    "VulnerabilityID": "image-unsigned",
+                    "Target": "ghcr.io/acme/api:99",
+                    "PkgName": "ghcr.io/acme/api",
+                    "Severity": "MEDIUM",
+                    "Source": "cosign",
+                }
+                other_repo = {
+                    **same_repo_new_tag,
+                    "Target": "ghcr.io/acme/other:99",
+                    "PkgName": "ghcr.io/acme/other",
+                }
+                other_rule = {
+                    **same_repo_new_tag,
+                    "VulnerabilityID": "image-unexpected-signer",
+                    "Severity": "HIGH",
+                }
+                self.assertEqual(
+                    baseline.new_findings(
+                        {"json_data": [same_repo_new_tag, other_repo, other_rule]},
+                        loaded,
+                    ),
+                    [other_repo, other_rule],
+                )
 
     def test_verify_images_image_only_and_compose_paths(self):
         from types import SimpleNamespace
